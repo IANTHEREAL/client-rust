@@ -11083,6 +11083,10 @@ impl<PdC: PdClient> Committer<PdC> {
                 commit_timestamp.version()
             )));
         }
+        self.check_commit_timestamp_upper_bound(commit_timestamp)
+    }
+
+    fn check_commit_timestamp_upper_bound(&self, commit_timestamp: &Timestamp) -> Result<()> {
         if self
             .settings
             .commit_timestamp_upper_bound
@@ -11883,8 +11887,8 @@ impl<PdC: PdClient> Committer<PdC> {
                         check_min_commit_ts_gap(&expired)?;
                         // client-go's actionCommit retry allocates a fresh
                         // timestamp and updates CommitVersion in place. The
-                        // initial schema, lifetime, and upper-bound checks
-                        // are deliberately not repeated at this boundary.
+                        // initial schema and lifetime checks are deliberately
+                        // not repeated at this boundary.
                         // client-go `actionCommit` retries on its batch
                         // Backoffer, whose ctx the commit's sends set.
                         commit_version = match &source_retry_owner {
@@ -11894,6 +11898,10 @@ impl<PdC: PdClient> Committer<PdC> {
                                 self.get_timestamp_for_commit_with_bo_blocking(&mut self.new_txn_backoffer(bo, max_sleep))?
                             }
                         };
+                        // client-go pull request 2143 (pingcap/tidb#69836):
+                        // the new timestamp must stay under the upper bound,
+                        // as `prepareTxnFileCommitTS` checks on its retry.
+                        self.check_commit_timestamp_upper_bound(&commit_version)?;
                         continue;
                     }
                     Some(err) => return Err(err),
@@ -25574,7 +25582,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn source_standard_commit_ts_expired_reallocates_without_revalidating() {
+    async fn source_standard_commit_ts_expired_reallocates_and_rechecks_only_the_upper_bound() {
         struct Version;
         impl super::SchemaVersion for Version {
             fn schema_meta_version(&self) -> i64 {
@@ -25682,7 +25690,7 @@ mod tests {
         );
         assert_eq!(tagger_calls.load(Ordering::SeqCst), 1);
         assert_eq!(schema_checks.load(Ordering::SeqCst), 1);
-        assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 2);
     }
 
     /// Go `actionCommit.handleSingleBatch` compares the key TiKV sent before

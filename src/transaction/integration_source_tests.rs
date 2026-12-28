@@ -2285,6 +2285,65 @@ async fn source_go_integration_tests_async_commit_test_TestAsyncCommitLifecycleH
     assert!(reached_post.load(Ordering::SeqCst));
 }
 
+/// client-go pull request 2143. The store itself rejects the held commit: a
+/// reader pushed the lock's min commit timestamp past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+#[allow(non_snake_case)]
+async fn source_go_integration_tests_async_commit_test_TestCommitTSUpperBoundCheckAfterMinCommitTSPushed(
+) {
+    let (_cluster, pd) = source_integration_store();
+    let key = b"~async_commit/commit_ts_upper_bound".to_vec();
+    let mut transaction = source_integration_transaction(&pd, false).await;
+    transaction.put(key.clone(), b"v".to_vec()).await.unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let captured_checks = Arc::clone(&checks);
+    transaction.set_commit_timestamp_upper_bound_check(move |_| {
+        captured_checks.fetch_add(1, Ordering::SeqCst) == 0
+    });
+    let commits = Arc::new(AtomicUsize::new(0));
+    let reached_commit = Arc::new(tokio::sync::Notify::new());
+    let pushed = Arc::new(tokio::sync::Notify::new());
+    let (captured_commits, reached, release) = (
+        Arc::clone(&commits),
+        Arc::clone(&reached_commit),
+        Arc::clone(&pushed),
+    );
+    transaction.set_rpc_interceptor(crate::new_rpc_interceptor(
+        "hold-first-commit",
+        move |_, request, next| {
+            let hold = request.as_any().is::<kvrpcpb::CommitRequest>()
+                && captured_commits.fetch_add(1, Ordering::SeqCst) == 0;
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            Box::pin(async move {
+                if hold {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+                next().await
+            })
+        },
+    ));
+    let commit = tokio::spawn(async move { Box::pin(transaction.commit()).await });
+    tokio::time::timeout(Duration::from_secs(5), reached_commit.notified())
+        .await
+        .expect("commit returned before its first Commit RPC");
+
+    let reader = source_integration_transaction(&pd, false).await;
+    assert_eq!(reader.get(key).await.unwrap(), None);
+    pushed.notify_one();
+
+    let error = commit.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("check commit ts upper bound fail"),
+        "{error:?}"
+    );
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 #[allow(non_snake_case)]
