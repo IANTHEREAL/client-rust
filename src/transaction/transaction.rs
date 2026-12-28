@@ -25642,15 +25642,15 @@ mod tests {
                 Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>)
             },
         )));
-        rpc.set_timestamp(Timestamp::from_version(9));
+        rpc.set_timestamp_sequence([9, 10].map(Timestamp::from_version));
         let schema_checks = Arc::new(AtomicUsize::new(0));
-        let upper_bound_checks = Arc::new(AtomicUsize::new(0));
+        let upper_bound_checks = Arc::new(Mutex::new(Vec::new()));
         let captured_upper_bound_checks = Arc::clone(&upper_bound_checks);
         let mut settings = CommitSettings::default();
         settings.schema_version = Some(Arc::new(Version));
         settings.schema_lease_checker = Some(Arc::new(Checker(Arc::clone(&schema_checks))));
-        settings.commit_timestamp_upper_bound = Some(Arc::new(move |_| {
-            captured_upper_bound_checks.fetch_add(1, Ordering::SeqCst);
+        settings.commit_timestamp_upper_bound = Some(Arc::new(move |commit_ts| {
+            captured_upper_bound_checks.lock().unwrap().push(commit_ts);
             true
         }));
         let tagger_calls = Arc::new(AtomicUsize::new(0));
@@ -25681,16 +25681,16 @@ mod tests {
                 .await
                 .unwrap()
                 .version(),
-            9
+            10
         );
-        assert_eq!(*commit_versions.lock().unwrap(), vec![9, 9]);
+        assert_eq!(*commit_versions.lock().unwrap(), vec![9, 10]);
         assert_eq!(
             *primary_keys.lock().unwrap(),
             vec![b"tagged-primary-1".to_vec(), b"tagged-primary-1".to_vec()]
         );
         assert_eq!(tagger_calls.load(Ordering::SeqCst), 1);
         assert_eq!(schema_checks.load(Ordering::SeqCst), 1);
-        assert_eq!(upper_bound_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(*upper_bound_checks.lock().unwrap(), vec![9, 10]);
     }
 
     /// Go `actionCommit.handleSingleBatch` compares the key TiKV sent before

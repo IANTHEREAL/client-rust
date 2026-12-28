@@ -777,7 +777,7 @@ fn source_go_integration_tests_2pc_test_TestRejectCommitTS() {
 #[allow(non_snake_case)]
 fn source_go_integration_tests_2pc_test_TestCommitTSUpperBoundCheckOnCommitTSExpired() {
     source_2pc_run(|| async move {
-        let (_cluster, pd) = source_integration_store();
+        let (cluster, pd) = source_integration_store();
         let key = b"~2pc/commit_ts_upper_bound".to_vec();
         let mut transaction = source_integration_transaction(&pd, false).await;
         transaction.put(key.clone(), b"value".to_vec()).await.unwrap();
@@ -826,7 +826,12 @@ fn source_go_integration_tests_2pc_test_TestCommitTSUpperBoundCheckOnCommitTSExp
             "{error:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(checked.lock().unwrap().len(), 2);
+        let checked = checked.lock().unwrap().clone();
+        assert!(
+            matches!(checked[..], [first, renewed] if renewed > first),
+            "{checked:?}"
+        );
+        source_2pc_wait_unlocked(&cluster, &key);
         let reader = source_integration_transaction(&pd, false).await;
         assert_eq!(reader.get(key).await.unwrap(), None);
     });
